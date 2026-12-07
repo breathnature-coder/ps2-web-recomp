@@ -2921,7 +2921,17 @@ void queue_pre(const PreOp &op) {
     g_pre.push_back(op);
 }
 
-void submit(WGPUTextureView present_view);
+struct ReadbackCopy {
+    WGPUBuffer source, destination;
+    std::uint64_t offset, bytes;
+
+    void encode(WGPUCommandEncoder enc) const {
+        wgpuCommandEncoderCopyBufferToBuffer(enc, source, offset, destination, 0, bytes);
+    }
+};
+
+std::uint64_t g_queue_submits = 0, g_fused_readbacks = 0;
+void submit(WGPUTextureView present_view = nullptr, const ReadbackCopy *copy = nullptr);
 
 std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uint32_t lead_bits) {
     Image &im = g_image;
@@ -3784,6 +3794,7 @@ void profile_submit() {
         wgpuCommandEncoderCopyBufferToBuffer(enc, g_profile_resolve, 0, g_profile_read, 0, n * 16);
     }
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    ++g_queue_submits;
     wgpuQueueSubmit(g_queue, 1, &cmd);
     track_decode_submission(g_serial);
     wgpuCommandBufferRelease(cmd);
@@ -3824,7 +3835,7 @@ void profile_submit() {
 }
 
 // Browsers copy writes above about 1 MiB through a slower path, so large uploads go in pieces.
-void submit(WGPUTextureView present_view = nullptr) {
+void submit(WGPUTextureView present_view, const ReadbackCopy *copy) {
     const Timed timed(kCpuSubmit);
     if (g_commands.empty() && !present_view) return;
     if (g_profile_out && !present_view && g_timestamps && frame_count() >= g_profile_from && frame_count() < g_profile_to) {
@@ -3932,7 +3943,12 @@ void submit(WGPUTextureView present_view = nullptr) {
         wgpuRenderPassEncoderEnd(rp);
         wgpuRenderPassEncoderRelease(rp);
     }
+    if (copy) {
+        copy->encode(enc);
+        ++g_fused_readbacks;
+    }
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    ++g_queue_submits;
     wgpuQueueSubmit(g_queue, 1, &cmd);
     // Authorize reuse only for the batch just submitted. The current batch
     // serial advances in submitted(); it remains protected during recording.
@@ -3958,13 +3974,26 @@ void submit(WGPUTextureView present_view = nullptr) {
     submitted();
 }
 
-void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t offset = 0) {
+// Append the copy after all producers and before mapping. Profiling owns its
+// encoder, and a read of already-current VRAM may have no producers at all.
+void submit_readback(const ReadbackCopy &copy) {
+    static const bool fuse = !std::getenv("PS2_FUSE_READBACK") || std::atoi(std::getenv("PS2_FUSE_READBACK")) != 0;
+    if (fuse && !g_commands.empty() && !g_profile_out) {
+        submit(nullptr, &copy);
+        return;
+    }
+    submit();
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-    wgpuCommandEncoderCopyBufferToBuffer(enc, source, offset, g_readback, 0, bytes);
+    copy.encode(enc);
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    ++g_queue_submits;
     wgpuQueueSubmit(g_queue, 1, &cmd);
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(enc);
+}
+
+void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t offset = 0) {
+    submit_readback({source, g_readback, offset, bytes});
     bool done = false;
     WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
@@ -4813,13 +4842,7 @@ bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t by
     flush_all();
     sync_bytes(offset, bytes);
     if (g_scale != 1) dispatch_linear(kResolve, bytes / 4, push_params({offset / 4}));
-    submit();
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-    wgpuCommandEncoderCopyBufferToBuffer(enc, g_scale == 1 ? g_vram : g_scratch, offset, g_pending.buffer, 0, bytes);
-    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-    wgpuQueueSubmit(g_queue, 1, &cmd);
-    wgpuCommandBufferRelease(cmd);
-    wgpuCommandEncoderRelease(enc);
+    submit_readback({g_scale == 1 ? g_vram : g_scratch, g_pending.buffer, offset, bytes});
     g_pending.memory = memory;
     g_pending.offset = offset;
     g_pending.bytes = bytes;
@@ -4847,19 +4870,16 @@ void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
     flush_all();
     sync_bytes(offset, bytes);
     if (g_scale == 1) {
-        submit();
         read_back(g_vram, bytes, memory + offset, offset);
         return;
     }
     dispatch_linear(kResolve, bytes / 4, push_params({offset / 4}));
-    submit();
     read_back(g_scratch, bytes, memory + offset, offset);
 }
 
 void read_state(std::vector<std::uint32_t> &vram, std::uint32_t &scale, std::vector<std::uint32_t> &clut) {
     flush_all();
     sync_all();
-    submit();
     scale = g_scale;
     vram.resize(static_cast<std::size_t>(kMemorySize / 4) * g_scale * g_scale);
     read_back(g_vram, vram.size() * 4, vram.data());
@@ -4901,6 +4921,8 @@ void stats() {
     if (g_mode == Mode::off) return;
     if (sparse_load_on()) std::fprintf(stderr, "[gpu] sparse loads: %.0f source pixels skipped, %.0f gap store decisions deferred\n",
                                      double(g_sparse_saved_pixels), double(g_sparse_gap_stores));
+    std::fprintf(stderr, "[gpu] queue: %llu submissions, %llu fused readbacks\n",
+                 static_cast<unsigned long long>(g_queue_submits), static_cast<unsigned long long>(g_fused_readbacks));
     std::fprintf(stderr, "[gpu] %llu submits, dispatches:", static_cast<unsigned long long>(g_submits));
     for (int i = 0; i < kPipelines; ++i) std::fprintf(stderr, " %s %llu", kEntryPoints[i], static_cast<unsigned long long>(g_dispatches[i]));
     std::fprintf(stderr, "\n");
@@ -5140,13 +5162,7 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
         sync_display(src);
         const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u});
         g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
-        submit();
-        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-        wgpuCommandEncoderCopyBufferToBuffer(enc, g_scratch, 0, slot->buffer, 0, bytes);
-        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-        wgpuQueueSubmit(g_queue, 1, &cmd);
-        wgpuCommandBufferRelease(cmd);
-        wgpuCommandEncoderRelease(enc);
+        submit_readback({g_scratch, slot->buffer, 0, bytes});
         slot->busy = true;
         slot->order = ++g_copy_order;
         slot->width = src.width * g_scale;
@@ -5169,7 +5185,6 @@ bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::ui
     sync_display(src);
     const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u});
     g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
-    submit();
     width = src.width * g_scale;
     height = src.height * g_scale;
     rgba.resize(static_cast<std::size_t>(width) * height);
