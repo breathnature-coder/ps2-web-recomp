@@ -302,6 +302,7 @@ std::uint32_t g_cache_head = 0;
 std::uint64_t g_serial = 1;
 std::uint64_t g_cache_pressure_fallbacks = 0, g_cache_pressure_bytes = 0;
 std::uint64_t g_cache_pressure_spill_hits = 0, g_cache_pressure_bytes_saved = 0;
+std::uint64_t g_pre_order_fast_batches = 0, g_pre_order_fast_ops = 0;
 
 std::uint64_t content_key(const std::uint8_t *p, std::size_t n) {
     std::uint64_t h = static_cast<std::uint64_t>(n) * 0x9E3779B97F4A7C15ull;
@@ -1236,6 +1237,7 @@ struct NativeDraw {
     std::uint32_t param, vertices, x, y, w, h;
     float constant;
     bool feedback = false, in_place = false;
+    std::uint32_t first_vertex = 0;
 };
 
 struct NativePass {
@@ -1257,6 +1259,7 @@ struct NativeState {
     float constant = 0.0f;
     bool draws = true;
     bool alpha_factor = false;  // the source alpha is a blend factor, which the blender clamps to one (0x80)
+    bool fix_factor = false;    // FIX is emitted as the dual-source alpha factor
     std::uint32_t why = 0;      // an index into kWhy when the state is not for the native renderer
     bool feedback = false;      // the shader makes the whole pixel from the one already there
 };
@@ -1265,11 +1268,12 @@ constexpr std::size_t kMaxSurfaces = 24;
 
 bool g_native = false, g_in_place_feedback = false, g_framebuffer_fetch = false, g_coherent_fetch = false;
 std::uint64_t g_fetch_draws = 0;
+std::uint64_t g_native_param_binds = 0;
 std::uint64_t g_in_place_draws = 0, g_texture_barriers = 0;
 std::vector<std::unique_ptr<Surface>> g_surfaces, g_retired;
 std::vector<NativePass> g_native_passes;
 std::uint64_t g_surface_clock = 0;
-std::uint64_t g_native_batches = 0, g_native_prims = 0, g_compute_batches = 0, g_compute_prims = 0, g_stores = 0, g_loads = 0, g_native_draws = 0;
+std::uint64_t g_native_batches = 0, g_native_prims = 0, g_compute_batches = 0, g_compute_prims = 0, g_stores = 0, g_loads = 0, g_native_draws = 0, g_native_draws_merged = 0;
 WGPUBindGroupLayout g_native_layout = nullptr, g_target_layout = nullptr;
 WGPUPipelineLayout g_native_pipeline_layout = nullptr, g_store_layout = nullptr, g_feedback_pipeline_layout = nullptr;
 WGPUBindGroupLayout g_backdrop_layout = nullptr;
@@ -1508,6 +1512,7 @@ bool native_fixed(const std::uint32_t *w, bool has_depth, NativeState &out) {
     out.constant = 0.0f;
     out.premultiply = 0;
     out.alpha_factor = false;
+    out.fix_factor = false;
     if ((flags & 8u) && (mask & 7u)) {
         const std::uint32_t a = (modes >> 12) & 3u, b = (modes >> 14) & 3u, c = (modes >> 16) & 3u, d = (modes >> 18) & 3u;
         // (A - B) * C + D as what multiplies the source and the destination colour: so many times C, plus one or not.
@@ -1558,15 +1563,14 @@ bool native_fixed(const std::uint32_t *w, bool has_depth, NativeState &out) {
             if (sf < 0 || df < 0 || (source_minus && dest_minus)) return why(11);
             op = source_minus ? 2u : dest_minus ? 1u : 0u;
             out.alpha_factor = c == 0;
-            if (c >= 2) {
-                blend |= 1u << 7;
-                out.constant = static_cast<float>(w[9]) / 128.0f;
-            }
+            if (c >= 2) out.fix_factor = true;
         }
         if (sf != 1 || df != 0 || op) blend |= 1u | (op << 1) | (static_cast<std::uint32_t>(sf) << 3) | (static_cast<std::uint32_t>(df) << 5);
         else blend = 0;
         if (!(blend & 1u)) out.constant = 0.0f;
     }
+    if (!(blend & 1u)) out.fix_factor = false;
+    out.constant = 0.0f;
     out.draws = !(zte && ztst == 0) && (mask || write_z);
     // PS2_NATIVE_Z=fast leaves depth to the rasterizer's interpolation: quicker where much is hidden, and a step off
     // the compute rasterizer's depth here and there, which shows where both draw surfaces lying on each other.
@@ -1620,9 +1624,8 @@ WGPURenderPipeline native_pipeline(std::uint32_t key) {
     WGPUConstantEntry constant = WGPU_CONSTANT_ENTRY_INIT;
     constant.key = view("SCALE");
     constant.value = static_cast<double>(g_scale);
-    const bool from_fix = (key >> 15) & 1u;
-    const WGPUBlendFactor factors[4] = {WGPUBlendFactor_Zero, WGPUBlendFactor_One, from_fix ? WGPUBlendFactor_Constant : WGPUBlendFactor_Src1Alpha,
-                                        from_fix ? WGPUBlendFactor_OneMinusConstant : WGPUBlendFactor_OneMinusSrc1Alpha};
+    const WGPUBlendFactor factors[4] = {WGPUBlendFactor_Zero, WGPUBlendFactor_One, WGPUBlendFactor_Src1Alpha,
+                                        WGPUBlendFactor_OneMinusSrc1Alpha};
     const WGPUBlendOperation ops[3] = {WGPUBlendOperation_Add, WGPUBlendOperation_Subtract, WGPUBlendOperation_ReverseSubtract};
     WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
     blend.color.operation = ops[std::min((key >> 9) & 3u, 2u)];
@@ -2157,6 +2160,17 @@ bool flush_native(std::uint32_t prims) {
     plan_decodes(prims);
     const std::uint32_t prim_offset = arena_append(b.prims.data(), b.prims.size() * 4);
     const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
+    static const bool draw_batching = !std::getenv("PS2_NATIVE_DRAW_BATCH") || std::atoi(std::getenv("PS2_NATIVE_DRAW_BATCH")) != 0;
+    // Effective shader flags can differ from raw GS flags (for example, a
+    // redundant alpha test removed by native_fixed). Fill these records while
+    // classifying each state run below, without re-running native_state per setup.
+    std::vector<std::uint32_t> setup_state;
+    std::uint32_t shared_params[2] = {~0u, ~0u};
+    if (draw_batching) {
+        setup_state.resize((b.setups.size() / kSetupWords) * 3u);
+        for (std::size_t setup = 0; setup < b.setups.size() / kSetupWords; ++setup)
+            setup_state[setup * 3u] = b.setups[setup * kSetupWords];
+    }
     dispatch_decodes(setup_offset);
     NativePass pass{color, depth, {}};
     // Feedback groups emit one copy command and one draw each. Reserve
@@ -2170,12 +2184,17 @@ bool flush_native(std::uint32_t prims) {
         while (j < prims && b.prims[j * kPrimWords] == rec[0] && b.prims[j * kPrimWords + 1] == rec[1]) ++j;
         const std::uint32_t *w = b.setups.data() + rec[0] * kSetupWords;
         NativeState state;
-        native_state(w, depth != nullptr, state);
+        const bool state_valid = native_state(w, depth != nullptr, state);
+        if (draw_batching && state_valid) {
+            setup_state[rec[0] * 3u] = state.flags;
+            setup_state[rec[0] * 3u + 1u] = state.premultiply;
+            setup_state[rec[0] * 3u + 2u] = state.fix_factor ? 1u : 0u;
+        }
         const std::uint32_t x0 = std::min(w[10] & 0xFFFFu, color->width), x1 = std::min((w[10] >> 16) + 1, color->width);
         const std::uint32_t y0 = std::min(w[11] & 0xFFFFu, color->height), y1 = std::min((w[11] >> 16) + 1, color->height);
         if (native_debug()) for (std::uint32_t q = i; q < j; ++q) std::fprintf(stderr, "[prim] %u,%u-%u,%u z %06X tex %04X/%u/%02X %ux%u clamp %X dec %X\n", b.prims[q * kPrimWords + 2] & 0xFFFF, b.prims[q * kPrimWords + 2] >> 16, b.prims[q * kPrimWords + 3] & 0xFFFF, b.prims[q * kPrimWords + 3] >> 16, b.prims[q * kPrimWords + 24], w[12], w[13], w[14], 1u << (w[15] & 0xFF), 1u << (w[15] >> 8), (w[7] >> 24) & 0xF, w[24]);
         if (native_debug()) std::fprintf(stderr, "[native] prims %u..%u kind %u key %05X flags %05X modes %08X fpsm %02X tpsm %02X sc %u,%u-%u,%u box %d,%d-%d,%d draws %d\n", i, j, rec[1], state.key, w[0], w[7], w[3], w[14], x0, y0, x1, y1, b.minx, b.miny, b.maxx, b.maxy, state.draws);
-        if (state.draws && x0 < x1 && y0 < y1) {
+        if (state_valid && state.draws && x0 < x1 && y0 < y1) {
             std::array<std::uint32_t, kParamStride / 4> record{};
             std::memcpy(record.data(), w, kSetupWords * 4);
             record[0] = state.flags;
@@ -2184,15 +2203,45 @@ bool flush_native(std::uint32_t prims) {
             record[34] = color->width;
             record[35] = color->height;
             record[36] = state.premultiply;
+            record[37] = setup_offset;
+            record[41] = state.fix_factor ? 1u : 0u;
             if (!state.feedback || g_coherent_fetch) {
                 const auto pipeline = native_pipeline(state.key | (state.feedback ? kFramebufferFetch : 0u));
                 if (state.feedback) {
                     ++g_fetch_draws;
                     g_feedback_draws += j - i;
                 }
-                g_param_records.push_back(record);
-                pass.draws.push_back({pipeline, static_cast<std::uint32_t>(g_param_records.size() - 1), (j - i) * (rec[1] ? 6u : 3u), x0, y0, x1 - x0,
-                                      y1 - y0, state.constant});
+                // Keep the first setup inline for single-run draws. Only switch to
+                // indexed state when another run actually reuses the same record.
+                auto &shared = shared_params[rec[1] ? 1 : 0];
+                const bool share = draw_batching && !state.feedback;
+                const unsigned stride = rec[1] ? 6u : 3u;
+                const auto vertices = (j - i) * stride;
+                if (share && shared != ~0u) {
+                    auto &base = g_param_records[shared];
+                    base[40] = 1;
+                    const auto first = (record[32] - base[32]) / kPrimWords * stride;
+                    auto &prev = pass.draws.back();
+                    // Copies, feedback, skipped primitives and pipeline changes break runs.
+                    if (prev.pipeline == pipeline && prev.param == shared && prev.first_vertex + prev.vertices == first) {
+                        const auto right = std::max(prev.x + prev.w, x1);
+                        const auto bottom = std::max(prev.y + prev.h, y1);
+                        prev.x = std::min(prev.x, x0);
+                        prev.y = std::min(prev.y, y0);
+                        prev.w = right - prev.x;
+                        prev.h = bottom - prev.y;
+                        prev.vertices += vertices;
+                        ++g_native_draws_merged;
+                    } else {
+                        pass.draws.push_back({pipeline, shared, vertices, x0, y0, x1 - x0, y1 - y0, state.constant});
+                        pass.draws.back().first_vertex = first;
+                    }
+                } else {
+                    const auto param = static_cast<std::uint32_t>(g_param_records.size());
+                    g_param_records.push_back(record);
+                    if (share) shared = param;
+                    pass.draws.push_back({pipeline, param, vertices, x0, y0, x1 - x0, y1 - y0, state.constant});
+                }
             } else {
                 WGPURenderPipeline snapshot_pipeline = nullptr, fetch_pipeline = nullptr;
                 // The draw's primitives go in groups of which no two can cover the same pixel: each group reads the
@@ -2244,7 +2293,13 @@ bool flush_native(std::uint32_t prims) {
         }
         i = j;
     }
-    g_native_draws += pass.draws.size();
+    if (draw_batching && ((shared_params[0] != ~0u && g_param_records[shared_params[0]][40]) ||
+                          (shared_params[1] != ~0u && g_param_records[shared_params[1]][40]))) {
+        const auto offset = arena_append(setup_state.data(), setup_state.size() * 4);
+        for (auto param : shared_params)
+            if (param != ~0u) g_param_records[param][39] = offset;
+    }
+
     TRACE("native %u prims %zu draws %zu decodes fb %X/%u/%02X z %X/%02X%s box %d,%d-%d,%d reads %zu\n", prims, pass.draws.size(), g_decodes.size(), b.fbp, b.fbw, b.fpsm, b.zbp, b.zpsm,
           b.zte ? (b.zwrite ? " zw" : " zt") : " -", b.minx, b.miny, b.maxx, b.maxy, g_batch_reads.size());
     if (!pass.draws.empty()) {
@@ -2693,6 +2748,52 @@ bool batch_conflict(const Range &r, bool clut) {
 }
 
 // Emits the first `upto` of the queued uploads and CLUT loads (all of them by default).
+bool reorder_independent_pre_ops() {
+    // If no upload can touch any queued CLUT load, the normal insertion pass
+    // moves every upload ahead of every CLUT. Detect that case by GS pages,
+    // which can only add false positives, then do the same stable ordering in
+    // linear time instead of repeatedly shifting the vector.
+    constexpr std::uint64_t page_bytes = 8192;
+    constexpr std::uint64_t page_count = kMemorySize / page_bytes;
+    static_assert(page_count == 512);
+    if (g_pre.size() < 32) return false;
+    std::array<bool, page_count> clut_pages{};
+    bool has_clut = false, has_upload = false;
+    for (const PreOp &op : g_pre) {
+        if (!op.clut) {
+            has_upload = true;
+            continue;
+        }
+        has_clut = true;
+        if (op.range.hi <= op.range.lo) continue;
+        const std::uint64_t first = op.range.lo / page_bytes;
+        const std::uint64_t last = (op.range.hi - 1) / page_bytes;
+        if (last - first >= page_count) {
+            clut_pages.fill(true);
+            continue;
+        }
+        for (std::uint64_t page = first; page <= last; ++page)
+            clut_pages[page % page_count] = true;
+    }
+    if (!has_clut || !has_upload) return false;
+    for (const PreOp &op : g_pre) {
+        if (op.clut || op.range.hi <= op.range.lo) continue;
+        const std::uint64_t first = op.range.lo / page_bytes;
+        const std::uint64_t last = (op.range.hi - 1) / page_bytes;
+        if (last - first >= page_count) return false;
+        for (std::uint64_t page = first; page <= last; ++page)
+            if (clut_pages[page % page_count]) return false;
+    }
+    std::vector<PreOp> ordered;
+    ordered.reserve(g_pre.size());
+    for (const PreOp &op : g_pre) if (!op.clut) ordered.push_back(op);
+    for (const PreOp &op : g_pre) if (op.clut) ordered.push_back(op);
+    g_pre = std::move(ordered);
+    ++g_pre_order_fast_batches;
+    g_pre_order_fast_ops += g_pre.size();
+    return true;
+}
+
 void emit_pre(std::size_t upto) {
     const Timed timed(kCpuPre);
     std::vector<PreOp> later;
@@ -2718,9 +2819,10 @@ void emit_pre(std::size_t upto) {
             TRACE("%s %llX-%llX rec %X %X %X %X %X %X %X %X %X %X %X rect %u,%u-%u,%u\n", op.clut ? "clut" : "upload", static_cast<unsigned long long>(op.range.lo),
                   static_cast<unsigned long long>(op.range.hi), op.rec[0], op.rec[1], op.rec[2], op.rec[3], op.rec[4], op.rec[5], op.rec[6], op.rec[7], op.rec[8], op.rec[9], op.rec[10], op.x0, op.y0,
                   op.x1, op.y1);
-    // Uploads go ahead of the CLUT loads queued before them, as far as no such load reads what the upload writes:
-    // a game alternates the two, and every change from one kind to the other is a dispatch.
-    {
+    // Independent streams can be stably partitioned in linear time. If a
+    // cross-type GS-page overlap exists, keep the exact dependency-aware
+    // insertion logic below.
+    if (!reorder_independent_pre_ops()) {
         std::vector<PreOp> ordered;
         ordered.reserve(g_pre.size());
         for (const PreOp &op : g_pre) {
@@ -3039,9 +3141,9 @@ struct DrawRegions {
             return;
         }
         const auto &record = g_param_records[draw.param];
-        const std::uint32_t first = record[32];
         const std::uint32_t kind = record[33];
         const std::uint32_t per_primitive = kind ? 6u : 3u;
+        const auto first = record[32] + (draw.first_vertex / per_primitive) * kPrimWords;
         for (std::uint32_t n = 0; n < draw.vertices / per_primitive; ++n) {
             const auto *primitive = g_arena.data() + first + n * kPrimWords;
             visit(outline(primitive), true);
@@ -3232,6 +3334,7 @@ std::size_t encode_native(WGPUCommandEncoder enc, std::size_t i, bool merge, [[m
     }
     WGPURenderPassEncoder rp = nullptr;
     WGPURenderPipeline current = nullptr;
+    std::uint32_t current_param = ~0u;
     float constant = 0.0f;
     std::uint32_t last_x = ~0u, last_y = ~0u, last_w = ~0u, last_h = ~0u;
     WGPUBindGroup feedback_group_bound = nullptr;
@@ -3264,6 +3367,7 @@ std::size_t encode_native(WGPUCommandEncoder enc, std::size_t i, bool merge, [[m
                     wgpuRenderPassEncoderEnd(rp);
                     wgpuRenderPassEncoderRelease(rp);
                     rp = nullptr;
+                    current_param = ~0u;
                     ++g_feedback_pass_restarts;
                 }
                 WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -3273,6 +3377,7 @@ std::size_t encode_native(WGPUCommandEncoder enc, std::size_t i, bool merge, [[m
                 const WGPUExtent3D size{copy.w * g_scale, copy.h * g_scale, 1};
                 wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &size);
                 current = nullptr;
+                current_param = ~0u;
                 constant = 0.0f;
                 feedback_group_bound = nullptr;
                 last_x = last_y = last_w = last_h = ~0u;
@@ -3298,8 +3403,12 @@ std::size_t encode_native(WGPUCommandEncoder enc, std::size_t i, bool merge, [[m
                 wgpuRenderPassEncoderSetPipeline(rp, d.pipeline);
                 current = d.pipeline;
             }
-            const std::uint32_t offset = d.param * kParamStride;
-            wgpuRenderPassEncoderSetBindGroup(rp, 0, g_native_group, 1, &offset);
+            if (d.param != current_param) {
+                const std::uint32_t offset = d.param * kParamStride;
+                wgpuRenderPassEncoderSetBindGroup(rp, 0, g_native_group, 1, &offset);
+                current_param = d.param;
+                ++g_native_param_binds;
+            }
             if (d.x != last_x || d.y != last_y || d.w != last_w || d.h != last_h) {
                 wgpuRenderPassEncoderSetScissorRect(rp, d.x * g_scale, d.y * g_scale, d.w * g_scale, d.h * g_scale);
                 last_x = d.x; last_y = d.y; last_w = d.w; last_h = d.h;
@@ -3312,7 +3421,8 @@ std::size_t encode_native(WGPUCommandEncoder enc, std::size_t i, bool merge, [[m
 #ifdef PS2_GPU_GL
             if (access.enabled && first.color) access.before_draw(enc, d);
 #endif
-            wgpuRenderPassEncoderDraw(rp, d.vertices, 1, 0, 0);
+            ++g_native_draws;
+            wgpuRenderPassEncoderDraw(rp, d.vertices, 1, d.first_vertex, 0);
         }
         if (!merge || !next_native_pass(i, first)) break;
         ++i;
@@ -3356,12 +3466,18 @@ void submitted() {
     static std::uint64_t last[6] = {};
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
     if (seconds < 1.0) return;
-    static std::uint64_t last_draws = 0;
+    static std::uint64_t last_draws = 0, last_draws_merged = 0, last_param_binds = 0;
     const std::uint64_t now[6] = {g_native_batches, g_native_prims, g_compute_batches, g_compute_prims, g_stores, g_loads};
     std::fprintf(stderr, "[native] per second: %.0f batches (%.0f prims, %.0f draws) native, %.0f batches (%.0f prims) compute, %.0f stores, %.0f loads\n",
                  static_cast<double>(now[0] - last[0]) / seconds, static_cast<double>(now[1] - last[1]) / seconds, static_cast<double>(g_native_draws - last_draws) / seconds,
                  static_cast<double>(now[2] - last[2]) / seconds, static_cast<double>(now[3] - last[3]) / seconds, static_cast<double>(now[4] - last[4]) / seconds,
                  static_cast<double>(now[5] - last[5]) / seconds);
+    std::fprintf(stderr, "[native] adjacent draw batches: %.0f API draws removed/s\n",
+                 static_cast<double>(g_native_draws_merged - last_draws_merged) / seconds);
+    last_draws_merged = g_native_draws_merged;
+    std::fprintf(stderr, "[native] parameter bind groups: %.0f calls/s\n",
+                 static_cast<double>(g_native_param_binds - last_param_binds) / seconds);
+    last_param_binds = g_native_param_binds;
     static std::uint64_t last_sprite_copies = 0;
     if (g_sprite_copies != last_sprite_copies)
         std::fprintf(stderr, "[native] direct sprite copies: %.0f/s\n", double(g_sprite_copies - last_sprite_copies) / seconds);
@@ -3490,6 +3606,12 @@ void submitted() {
     last_cache_pressure_bytes = g_cache_pressure_bytes;
     last_cache_pressure_spill_hits = g_cache_pressure_spill_hits;
     last_cache_pressure_bytes_saved = g_cache_pressure_bytes_saved;
+    static std::uint64_t last_pre_order_fast_batches = 0, last_pre_order_fast_ops = 0;
+    std::fprintf(stderr, "[gpu] upload ordering: %.0f independent batches/s, %.0f ops/s on linear path\n",
+                 static_cast<double>(g_pre_order_fast_batches - last_pre_order_fast_batches) / seconds,
+                 static_cast<double>(g_pre_order_fast_ops - last_pre_order_fast_ops) / seconds);
+    last_pre_order_fast_batches = g_pre_order_fast_batches;
+    last_pre_order_fast_ops = g_pre_order_fast_ops;
     static std::uint64_t last_insufficient_space = 0, last_fragmented_space = 0;
     std::fprintf(stderr, "[native] decode preserved: %.0f insufficient-space skips/s, %.0f fragmented-space skips/s\n",
                  static_cast<double>(g_decode_insufficient_space - last_insufficient_space) / seconds,
@@ -4787,6 +4909,9 @@ void stats() {
                      static_cast<unsigned long long>(g_native_batches), static_cast<unsigned long long>(g_native_prims), static_cast<unsigned long long>(g_native_draws),
                      static_cast<unsigned long long>(g_compute_batches), static_cast<unsigned long long>(g_compute_prims), static_cast<unsigned long long>(g_stores),
                      static_cast<unsigned long long>(g_loads), g_surfaces.size(), g_native_pipelines.size());
+    if (g_native)
+        std::fprintf(stderr, "[gpu] native submission: %llu parameter binds, %llu merged draws\n",
+                     static_cast<unsigned long long>(g_native_param_binds), static_cast<unsigned long long>(g_native_draws_merged));
     if (g_framebuffer_fetch)
         std::fprintf(stderr, "[gpu] framebuffer fetch: %llu draws, %llu barriers, %llu snapshot copies\n",
                      static_cast<unsigned long long>(g_fetch_draws), static_cast<unsigned long long>(g_texture_barriers),

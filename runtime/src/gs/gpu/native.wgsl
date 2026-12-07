@@ -7,46 +7,49 @@
 // record in the data buffer, 33 the kind of primitive (0 triangles, 1 sprites), 34 and 35 the target's size in pixels,
 // 36 how the shader scales the colour for blending (see native_fs).
 
-fn param_setup() -> Setup {
+fn param_setup(index: u32) -> Setup {
     var s: Setup;
-    s.flags = prm(0u);
-    s.fbp = prm(1u);
-    s.fbw = prm(2u);
-    s.fpsm = prm(3u);
-    s.fbmsk = prm(4u);
-    s.zbp = prm(5u);
-    s.zpsm = prm(6u);
-    s.modes = prm(7u);
-    s.aref = prm(8u);
-    s.fix = prm(9u);
-    s.scax0 = i32(prm(10u) & 0xFFFFu);
-    s.scax1 = i32(prm(10u) >> 16u);
-    s.scay0 = i32(prm(11u) & 0xFFFFu);
-    s.scay1 = i32(prm(11u) >> 16u);
-    s.tbp = prm(12u);
-    s.tbw = prm(13u);
-    s.tpsm = prm(14u);
-    s.tw = prm(15u) & 0xFFu;
-    s.th = prm(15u) >> 8u;
-    s.cpsm = prm(16u);
-    s.csa = prm(17u);
-    s.minu = prm(18u) & 0xFFFFu;
-    s.maxu = prm(18u) >> 16u;
-    s.minv = prm(19u) & 0xFFFFu;
-    s.maxv = prm(19u) >> 16u;
-    s.ta0 = prm(20u) & 0xFFu;
-    s.ta1 = (prm(20u) >> 8u) & 0xFFu;
-    s.fogcol = prm(21u);
-    s.clut = prm(22u);
-    s.zmax = prm(23u);
-    s.dec = prm(24u);
-    s.tf = fmt_of(s.tpsm, s.tbp, s.tbw);
-    s.ff = fmt_of(s.fpsm, s.fbp, s.fbw);
-    s.zf = fmt_of(s.zpsm, s.zbp, s.fbw);
+    if (prm(40u) != 0u) {
+        s = load_setup(prm(37u) + index * SETUP_WORDS);
+        s.flags = data[prm(39u) + index * 3u];
+    } else {
+        s.flags = prm(0u);
+        s.fbp = prm(1u);
+        s.fbw = prm(2u);
+        s.fpsm = prm(3u);
+        s.fbmsk = prm(4u);
+        s.zbp = prm(5u);
+        s.zpsm = prm(6u);
+        s.modes = prm(7u);
+        s.aref = prm(8u);
+        s.fix = prm(9u);
+        s.scax0 = i32(prm(10u) & 0xFFFFu);
+        s.scax1 = i32(prm(10u) >> 16u);
+        s.scay0 = i32(prm(11u) & 0xFFFFu);
+        s.scay1 = i32(prm(11u) >> 16u);
+        s.tbp = prm(12u);
+        s.tbw = prm(13u);
+        s.tpsm = prm(14u);
+        s.tw = prm(15u) & 0xFFu;
+        s.th = prm(15u) >> 8u;
+        s.cpsm = prm(16u);
+        s.csa = prm(17u);
+        s.minu = prm(18u) & 0xFFFFu;
+        s.maxu = prm(18u) >> 16u;
+        s.minv = prm(19u) & 0xFFFFu;
+        s.maxv = prm(19u) >> 16u;
+        s.ta0 = prm(20u) & 0xFFu;
+        s.ta1 = (prm(20u) >> 8u) & 0xFFu;
+        s.fogcol = prm(21u);
+        s.clut = prm(22u);
+        s.zmax = prm(23u);
+        s.dec = prm(24u);
+        s.tf = fmt_of(s.tpsm, s.tbp, s.tbw);
+        s.ff = fmt_of(s.fpsm, s.fbp, s.fbw);
+        s.zf = fmt_of(s.zpsm, s.zbp, s.fbw);
+    }
     return s;
-}
-
-// The rasterizer only decides which pixels a primitive may cover. What it gives a pixel is worked out in the fragment
+}// The rasterizer only decides which pixels a primitive may cover. What it gives a pixel is worked out in the fragment
 // stage with the compute rasterizer's own arithmetic (triangle_at and sprite_at), from the primitive's values handed
 // over unchanged: colours, texture coordinates and depth then agree with the compute rasterizer bit for bit, so the
 // two can draw the same scene in turns without their depths fighting or texels shifting.
@@ -62,6 +65,7 @@ struct NativeVertex {
     @location(7) @interpolate(flat) t2: vec4<f32>,
     @location(8) @interpolate(flat) dz: vec2<f32>,
     @location(9) @interpolate(flat) zi: vec2<u32>,
+    @location(10) @interpolate(flat) setup_index: u32,
 }
 
 const EXPAND: f32 = 0.125;
@@ -76,6 +80,7 @@ fn native_vs(@builtin(vertex_index) index: u32) -> NativeVertex {
     var z: f32;
     if (prm(33u) == 0u) {
         let p = prm(32u) + (index / 3u) * PRIM_WORDS;
+        out.setup_index = data[p];
         let n = index % 3u;
         out.pa = vec4<f32>(fat(p + 4u), fat(p + 5u), fat(p + 6u), fat(p + 7u));
         out.pb = vec4<f32>(fat(p + 8u), fat(p + 9u), fat(p + 10u), 0.0);
@@ -106,6 +111,7 @@ fn native_vs(@builtin(vertex_index) index: u32) -> NativeVertex {
         out.zi = vec2<u32>(data[p + 24u], data[p + 27u]);
     } else {
         let p = prm(32u) + (index / 6u) * PRIM_WORDS;
+        out.setup_index = data[p];
         let n = index % 6u;
         out.pa = vec4<f32>(fat(p + 4u), fat(p + 5u), fat(p + 6u), fat(p + 7u));
         // A sprite covers whole pixels, every sample of them: those whose coordinate is inside it.
@@ -124,7 +130,11 @@ fn native_vs(@builtin(vertex_index) index: u32) -> NativeVertex {
         out.dz = vec2<f32>(0.0);
         out.zi = vec2<u32>(data[p + 24u], 0u);
     }
-    if ((prm(0u) & F_ZTE) == 0u) {
+    var flags = prm(0u);
+    if (prm(40u) != 0u) {
+        flags = data[prm(39u) + out.setup_index * 3u];
+    }
+    if ((flags & F_ZTE) == 0u) {
         z = 0.0;  // no depth test: any Z is inside the view volume
     }
     let scale = f32(SCALE);
@@ -145,13 +155,16 @@ struct NativeShaded {
 
 // Depth test, blending and the channel mask are the pipeline's; only an alpha test that discards is here.
 fn native_shade(in: NativeVertex) -> NativeShaded {
-    let s = param_setup();
+    let s = param_setup(in.setup_index);
     let sx = u32(in.position.x);
     let sy = u32(in.position.y);
     let x = i32(sx / SCALE);
     let y = i32(sy / SCALE);
     let px = f32(x) + f32(sx % SCALE) / f32(SCALE);
     let py = f32(y) + f32(sy % SCALE) / f32(SCALE);
+    if (prm(40u) != 0u && (x < s.scax0 || x > s.scax1 || y < s.scay0 || y > s.scay1)) {
+        discard;
+    }
     var hit: Covered;
     if (prm(33u) == 0u) {
         hit = triangle_at(in.pa, in.pb, in.zi.y, in.c0, in.c1, in.c2, in.t0, in.t1, in.t2, in.zi.x, in.dz, px, py);
@@ -172,7 +185,8 @@ fn native_shade(in: NativeVertex) -> NativeShaded {
     // A blend equation where C scales only the source colour, (Cs - 0) * C or (0 - Cs) * C: the product is made here,
     // rounded as the GS rounds it, and the blender adds it to or takes it from the destination.
     var rgb = vec3<i32>(c.x, c.y, c.z) & vec3<i32>(0xFF);
-    let scaled = prm(36u);
+    let scaled = select(prm(36u), data[prm(39u) + in.setup_index * 3u + 1u], prm(40u) != 0u);
+    let fix_factor = select(prm(41u) != 0u, data[prm(39u) + in.setup_index * 3u + 2u] != 0u, prm(40u) != 0u);
     if ((scaled & 1u) != 0u) {
         var factor = c.w;
         if ((scaled & 2u) != 0u) {
@@ -186,7 +200,8 @@ fn native_shade(in: NativeVertex) -> NativeShaded {
     }
     var out: NativeShaded;
     out.color.color = vec4<f32>(f32(rgb.x), f32(rgb.y), f32(rgb.z), f32(a)) / 255.0;
-    out.color.factor = vec4<f32>(f32(c.w) / 128.0);
+    let factor = select(c.w, i32(s.fix), fix_factor);
+    out.color.factor = vec4<f32>(f32(factor) / 128.0);
     out.z = min(hit.at.z, s.zmax);
     return out;
 }
@@ -226,7 +241,7 @@ struct FeedbackShaded {
 }
 
 fn native_feedback(in: NativeVertex) -> FeedbackShaded {
-    let s = param_setup();
+    let s = param_setup(in.setup_index);
     let sx = u32(in.position.x);
     let sy = u32(in.position.y);
     let x = i32(sx / SCALE);

@@ -256,6 +256,13 @@ fn write_pixel(psm: u32, bp: u32, bw: u32, x: u32, y: u32, value: u32) {
     }
 }
 
+fn write_pixel_fmt(f: Fmt, x: u32, y: u32, value: u32) {
+    let l = addr(f, x, y);
+    for (var k = 0u; k < SCALE * SCALE; k = k + 1u) {
+        store(l, k, value);
+    }
+}
+
 fn bits_at(offset: u32, bit: u32, count: u32) -> u32 {
     let w = offset + bit / 32u;
     let s = bit % 32u;
@@ -286,6 +293,7 @@ fn cache_bits_at(offset: u32, bit: u32, count: u32) -> u32 {
 var<workgroup> upload_record: u32;
 var<workgroup> upload_group_start: u32;
 var<workgroup> upload_pixel_count: u32;
+var<workgroup> upload_format: Fmt;
 
 @compute @workgroup_size(64)
 fn upload(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
@@ -309,6 +317,7 @@ fn upload(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
             upload_record = r;
             upload_group_start = data[r + 11u];
             upload_pixel_count = data[r + 7u];
+            upload_format = fmt_of(data[r + 2u], data[r], data[r + 1u]);
         }
     }
     workgroupBarrier();
@@ -331,7 +340,7 @@ fn upload(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     } else {
         v = bits_at(data[r + 8u], data[r + 9u] + k * bpp, bpp);
     }
-    write_pixel(data[r + 2u], data[r], data[r + 1u], x, y, v);
+    write_pixel_fmt(upload_format, x, y, v);
 }
 
 @compute @workgroup_size(64)
